@@ -1,0 +1,6 @@
+build/
+Payload/
+xcuserdata/
+.DS_Store
+*.ipa
+export.plist

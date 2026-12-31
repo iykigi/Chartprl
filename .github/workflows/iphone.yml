@@ -1,0 +1,73 @@
+name: iPhone
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      testflight:
+        description: "ناردن بۆ TestFlight"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      # دروستکردن بۆ ئایفۆنی دەستکرد و کردنەوەی، تا دڵنیا بین کار دەکات
+      - name: Simulator
+        run: |
+          set -eo pipefail
+          xcodebuild -project OrgChart.xcodeproj -scheme OrgChart -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if 'iPhone' in x['name'] and 'Pro' in x['name']][-1])")
+          xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" build/Build/Products/Debug-iphonesimulator/OrgChart.app
+          xcrun simctl launch "$UDID" krd.orgchart.app
+          sleep 25
+          xcrun simctl io "$UDID" screenshot screen.png
+          D=$(xcrun simctl get_app_container "$UDID" krd.orgchart.app data)
+          test -s "$D/Documents/OrgChart-Data/data.json"
+          cmp "$D/Documents/OrgChart-Data/data.json" "$D/Library/Application Support/OrgChart-Data-2/data.json"
+      - name: iPhone (بەبێ واژوو)
+        run: |
+          set -eo pipefail
+          xcodebuild -project OrgChart.xcodeproj -scheme OrgChart -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/OrgChart.app Payload/
+          zip -qry OrgChart-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OrgChart
+          path: |
+            screen.png
+            OrgChart-unsigned.ipa
+
+  # پێویستی بە هەژماری Apple Developer و چوار نهێنی هەیە: TEAM_ID، ASC_KEY_ID، ASC_ISSUER_ID، ASC_KEY (ناوەڕۆکی فایلی p8)
+  testflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.testflight
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upload
+        env:
+          TEAM_ID: ${{ secrets.TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+        run: |
+          set -eo pipefail
+          KEY="$RUNNER_TEMP/key.p8"; (umask 077; printf '%s' "$ASC_KEY" > "$KEY"); trap 'rm -f "$KEY"' EXIT
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild -project OrgChart.xcodeproj -scheme OrgChart -configuration Release -destination 'generic/platform=iOS' -archivePath build/OrgChart.xcarchive DEVELOPMENT_TEAM="$TEAM_ID" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${AUTH[@]}" archive
+          cat > export.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>$TEAM_ID</string><key>signingStyle</key><string>automatic</string></dict></plist>
+          EOF
+          xcodebuild -exportArchive -archivePath build/OrgChart.xcarchive -exportOptionsPlist export.plist -exportPath build/export "${AUTH[@]}"
